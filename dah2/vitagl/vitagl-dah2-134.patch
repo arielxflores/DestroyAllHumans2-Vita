@@ -1,0 +1,639 @@
+diff --git a/source/custom_shaders.c b/source/custom_shaders.c
+index 3b91d11..4b68473 100644
+--- a/source/custom_shaders.c
++++ b/source/custom_shaders.c
+@@ -26,6 +26,16 @@
+ #include "shared.h"
+ #include "utils/glsl_utils.h"
+ #include "utils/shacccg_paramquery.h"
++
++/* dah2 (build 106): draw packets (vitaGL.h). What the draw paths below set on the GXM context is
++ * noted as they set it; draw.c's sceGxmDraw calls vgl_pk_emit just before drawing. */
++vglDrawPacket vgl_pk;
++void (*vglDrawPacketHook)(const vglDrawPacket *pk) = NULL;
++#define sceGxmSetVertexStream(c, i, pp) (vgl_pk.stream[(i) & 15] = (pp), vgl_pk.smask |= 1u << ((i) & 15), sceGxmSetVertexStream((c), (i), (pp)))
++#define sceGxmSetFragmentTexture(c, i, t) ((i) < 8 ? (sceClibMemcpy(vgl_pk.tex[(i) & 7], (t), 16), vgl_pk.tmask |= 1u << ((i) & 7)) : (vgl_pk.flags |= VGL_PK_UNSUPPORTED), sceGxmSetFragmentTexture((c), (i), (t)))
++#define sceGxmSetVertexTexture(c, i, t) (vgl_pk.flags |= VGL_PK_UNSUPPORTED, sceGxmSetVertexTexture((c), (i), (t)))
++#define sceGxmSetVertexProgram(c, vp) (vgl_pk.vprog = (vp), sceGxmSetVertexProgram((c), (vp)))
++#define sceGxmSetFragmentProgram(c, fp) (vgl_pk.fprog = (fp), sceGxmSetFragmentProgram((c), (fp)))
+ #if defined(HAVE_SHADER_CACHE) || defined(HAVE_TEX_CACHE)
+ #define XXH_STATIC_LINKING_ONLY
+ #define XXH_IMPLEMENTATION
+@@ -395,35 +405,57 @@ typedef struct {
+ 	SceGxmVertexProgram *vprog;
+ } vertex_layout_cache_entry;
+ 
+-#define VERTEX_LAYOUT_CACHE_ENTRIES 4
++/* dah2: a hashed, two-way cache. With 32 entries searched in order, a frame
++ * that draws with more program/vertex-array pairs than that (DAH2 has a
++ * couple of hundred array layouts) missed on nearly every draw and rebuilt
++ * the layout and looked the patched program up again each time. */
++#define VERTEX_LAYOUT_CACHE_ENTRIES 1024
+ static uint32_t vertex_program_layout_current_ver = 0;
+ static vertex_layout_cache_entry vertex_layout_cache[VERTEX_LAYOUT_CACHE_ENTRIES] = {};
+-static uint8_t vertex_layout_cache_id = 0;
++static uint8_t vertex_layout_next_way[VERTEX_LAYOUT_CACHE_ENTRIES / 2];
++uint32_t vgl_layout_hits = 0, vgl_layout_misses = 0;
++
++static inline __attribute__((always_inline)) uint32_t vertex_layout_slot(program *p, uint8_t type) {
++	uint32_t h = ((uint32_t)p >> 2) * 2654435761u ^ ((uint32_t)cur_vao >> 3) * 0x85EBCA6Bu ^ type;
++	h ^= h >> 15;
++	h *= 0x2C1B3C6Du;
++	h ^= h >> 13;
++	return h & (VERTEX_LAYOUT_CACHE_ENTRIES - 2);
++}
++
++#define VERTEX_LAYOUT_MATCH(entry, p, type) ((entry)->prog == (p) && (entry)->vao == cur_vao && (entry)->type == (type) \
++	&& (entry)->prog_version == (p)->vertex_layout_version && (entry)->vao_version == cur_vao->vertex_layout_version)
+ 
+ static inline __attribute__((always_inline)) vertex_layout_cache_entry *vertex_layout_lookup(program *p, uint8_t type, uint8_t variant) {
+-	for (uint32_t i = 0; i < VERTEX_LAYOUT_CACHE_ENTRIES; i++) {
+-		vertex_layout_cache_entry *entry = &vertex_layout_cache[i];
+-		if (entry->prog == p && entry->vao == cur_vao && entry->type == type && entry->prog_version == p->vertex_layout_version && entry->vao_version == cur_vao->vertex_layout_version && entry->variant == variant) {
+-			return entry;
+-		}
+-	}
++	vertex_layout_cache_entry *e = &vertex_layout_cache[vertex_layout_slot(p, type)];
++	if (VERTEX_LAYOUT_MATCH(e, p, type) && e->variant == variant) { vgl_layout_hits++; return e; }
++	e++;
++	if (VERTEX_LAYOUT_MATCH(e, p, type) && e->variant == variant) { vgl_layout_hits++; return e; }
++	vgl_layout_misses++;
+ 	return NULL;
+ }
+ 
+ static inline __attribute__((always_inline)) vertex_layout_cache_entry *vertex_layout_lookup_simple(program *p, uint8_t type) {
+-	for (uint32_t i = 0; i < VERTEX_LAYOUT_CACHE_ENTRIES; i++) {
+-		vertex_layout_cache_entry *entry = &vertex_layout_cache[i];
+-		if (entry->prog == p && entry->vao == cur_vao && entry->type == type && entry->prog_version == p->vertex_layout_version && entry->vao_version == cur_vao->vertex_layout_version) {
+-			return entry;
+-		}
+-	}
++	vertex_layout_cache_entry *e = &vertex_layout_cache[vertex_layout_slot(p, type)];
++	if (VERTEX_LAYOUT_MATCH(e, p, type)) { vgl_layout_hits++; return e; }
++	e++;
++	if (VERTEX_LAYOUT_MATCH(e, p, type)) { vgl_layout_hits++; return e; }
++	vgl_layout_misses++;
+ 	return NULL;
+ }
+ 
+ static inline __attribute__((always_inline)) void vertex_layout_cache_insert(program *p, uint8_t type, uint8_t variant,
+ 	GLboolean is_packed, GLboolean is_full_vbo, const SceGxmVertexAttribute *attributes, const SceGxmVertexStream *streams) {
+-	vertex_layout_cache_entry *entry = &vertex_layout_cache[vertex_layout_cache_id];
+-	vertex_layout_cache_id = (vertex_layout_cache_id + 1) & (VERTEX_LAYOUT_CACHE_ENTRIES - 1);
++	uint32_t s = vertex_layout_slot(p, type);
++	vertex_layout_cache_entry *entry = &vertex_layout_cache[s];
++	if (!(entry->prog == p && entry->vao == cur_vao && entry->type == type)) {
++		if (entry[1].prog == p && entry[1].vao == cur_vao && entry[1].type == type)
++			entry++;
++		else {
++			entry += vertex_layout_next_way[s >> 1];
++			vertex_layout_next_way[s >> 1] ^= 1;
++		}
++	}
+ 	entry->prog = p;
+ 	entry->vao = cur_vao;
+ 	entry->prog_version = p->vertex_layout_version;
+@@ -490,6 +522,98 @@ static inline __attribute__((always_inline)) void vertex_layout_setup_ptrs(progr
+ static shader *shaders[MAX_CUSTOM_SHADERS];
+ static program progs[MAX_CUSTOM_PROGRAMS];
+ 
++/* dah2 (build 106): a custom-program draw is about to be made: hand its packet to the hook */
++void vgl_pk_emit(uint32_t prim, uint32_t ifmt, const void *idx, uint32_t count)
++{
++	program *p = &progs[cur_program - 1];
++	vgl_pk.prim = prim; vgl_pk.ifmt = ifmt; vgl_pk.idx = idx; vgl_pk.count = count;
++	if (prim != SCE_GXM_PRIMITIVE_TRIANGLES && prim != SCE_GXM_PRIMITIVE_TRIANGLE_STRIP && prim != SCE_GXM_PRIMITIVE_TRIANGLE_FAN)
++		vgl_pk.flags |= VGL_PK_UNSUPPORTED;
++	vgl_pk.vunif = p->vert_uniforms ? vgl_def_vert_buf : NULL;
++	vgl_pk.vunif_size = p->vert_uniforms ? p->vshader->unif_buf_size : 0;
++	vgl_pk.vunif_cpu = p->vert_uniforms ? p->unif_vbuffer : NULL;
++	vgl_pk.funif = p->frag_uniforms ? vgl_def_frag_buf : NULL;
++	vgl_pk.funif_size = p->frag_uniforms ? p->fshader->unif_buf_size : 0;
++	vgl_pk.program = cur_program;
++	vglDrawPacketHook(&vgl_pk);
++	vgl_pk.smask = vgl_pk.tmask = vgl_pk.flags = 0;
++}
++
++/* dah2 (build 115): the replay skips GXM state the draw before it set already -- programs, fragment
++ * textures, vertex streams, the fragment uniform buffer (consecutive draws share most of it). Forgotten
++ * when a scene starts (scene_reset began one) and by vglDrawPacketReplayReset (the caller's own GL
++ * calls in between: clears, framebuffer changes, live draws). */
++static struct {
++	int valid;
++	const void *vp, *fp, *funif;
++	uint32_t tvalid, svalid;
++	uint32_t tex[8][4];
++	const void *stream[16];
++} vgl_rc;
++uint32_t vgl_dah2_replay_sets[2];     /* GXM state calls made / skipped by the replay (the port reports them) */
++void vglDrawPacketReplayReset(void) { vgl_rc.valid = 0; }
++
++void *vglDrawPacketReplayPrep(const vglDrawPacket *pk, int own_unif)
++{
++	uint32_t i, m, made = 0, skipped = 0;
++	void *ret = NULL;
++	extern GLboolean vgl_dah2_scene_pending(void);
++	const GLboolean new_scene = vgl_dah2_scene_pending();
++	scene_reset();
++	if (new_scene || !vgl_rc.valid) {
++		vgl_rc.valid = 1;
++		vgl_rc.vp = vgl_rc.fp = vgl_rc.funif = NULL;
++		vgl_rc.tvalid = vgl_rc.svalid = 0;
++	}
++	if (pk->vprog != vgl_rc.vp) { sceGxmSetVertexProgram(gxm_context, (const SceGxmVertexProgram *)pk->vprog); vgl_rc.vp = pk->vprog; made++; } else skipped++;
++	if (pk->fprog != vgl_rc.fp) {
++		sceGxmSetFragmentProgram(gxm_context, (const SceGxmFragmentProgram *)pk->fprog);
++		vgl_rc.fp = pk->fprog; vgl_rc.funif = NULL; made++;
++	} else skipped++;
++	for (m = pk->tmask, i = 0; m; m >>= 1, i++) {
++		if (!(m & 1u)) continue;
++		if ((vgl_rc.tvalid >> i) & 1u && vgl_rc.tex[i][0] == pk->tex[i][0] && vgl_rc.tex[i][1] == pk->tex[i][1]
++			&& vgl_rc.tex[i][2] == pk->tex[i][2] && vgl_rc.tex[i][3] == pk->tex[i][3]) { skipped++; continue; }
++		sceGxmSetFragmentTexture(gxm_context, i, (const SceGxmTexture *)pk->tex[i]);
++		vgl_rc.tex[i][0] = pk->tex[i][0]; vgl_rc.tex[i][1] = pk->tex[i][1]; vgl_rc.tex[i][2] = pk->tex[i][2]; vgl_rc.tex[i][3] = pk->tex[i][3];
++		vgl_rc.tvalid |= 1u << i; made++;
++	}
++	for (m = pk->smask, i = 0; m; m >>= 1, i++) {
++		if (!(m & 1u)) continue;
++		if ((vgl_rc.svalid >> i) & 1u && vgl_rc.stream[i] == pk->stream[i]) { skipped++; continue; }
++		sceGxmSetVertexStream(gxm_context, i, pk->stream[i]);
++		vgl_rc.stream[i] = pk->stream[i]; vgl_rc.svalid |= 1u << i; made++;
++	}
++	if (pk->vunif_size) {
++		if (!own_unif)
++			ret = vglReserveVertexUniformBuffer(pk->vunif_size);
++		else
++			sceGxmSetVertexDefaultUniformBuffer(gxm_context, pk->vunif);
++	}
++	vgl_dah2_replay_sets[0] += made; vgl_dah2_replay_sets[1] += skipped;
++	return ret;
++}
++
++void vglDrawPacketReplayDraw(const vglDrawPacket *pk)
++{
++	if (pk->funif_size && pk->funif != vgl_rc.funif) {
++		sceGxmSetFragmentDefaultUniformBuffer(gxm_context, pk->funif);
++		vgl_rc.funif = pk->funif;
++	}
++	sceGxmDraw(gxm_context, (SceGxmPrimitiveType)pk->prim, (SceGxmIndexFormat)pk->ifmt, pk->idx, pk->count);
++	/* the next draw of the title's sets its own uniforms again, whatever vitaGL thought was there */
++	dirty_shader_vert_unifs = GL_TRUE;
++	dirty_shader_frag_unifs = GL_TRUE;
++	vgl_pk.smask = vgl_pk.tmask = vgl_pk.flags = 0;
++}
++
++void vglDrawPacketReplay(const vglDrawPacket *pk, const void *vunif_data)
++{
++	void *b = vglDrawPacketReplayPrep(pk, vunif_data == NULL);
++	if (b) vgl_fast_memcpy(b, vunif_data, pk->vunif_size);
++	vglDrawPacketReplayDraw(pk);
++}
++
+ #ifdef HAVE_SHARK_LOG
+ static char *shark_log = NULL;
+ #endif
+@@ -773,18 +897,32 @@ static inline __attribute__((always_inline)) void compile_shader(shader *s, GLbo
+ 	shark_clear_output();
+ #ifdef HAVE_SHADER_CACHE
+ 	SceUID f = sceIoOpen(cache_fname, SCE_O_CREAT | SCE_O_WRONLY | SCE_O_TRUNC, 0777);
+-	size_t sz;
+-	void *buf = serialize_shader(NULL, &sz, s, save_bindings);
+-	sceIoWrite(f, buf, sz);
+-	sceIoClose(f);
+-	vgl_free(buf);
++	if (f < 0) {	/* dah2 build 134: its hash folder is made on first use (vglInit no longer makes all 512) */
++		char dir[256];
++		char *slash;
++		strncpy(dir, cache_fname, sizeof(dir) - 1);
++		dir[sizeof(dir) - 1] = 0;
++		slash = strrchr(dir, '/');
++		if (slash) {
++			*slash = 0;
++			sceIoMkdir(dir, 0777);
++			f = sceIoOpen(cache_fname, SCE_O_CREAT | SCE_O_WRONLY | SCE_O_TRUNC, 0777);
++		}
++	}
++	if (f >= 0) {
++		size_t sz;
++		void *buf = serialize_shader(NULL, &sz, s, save_bindings);
++		sceIoWrite(f, buf, sz);
++		sceIoClose(f);
++		vgl_free(buf);
++	}
+ #endif
+ }
+ 
+ void reset_custom_shaders(void) {
+ #if defined(HAVE_VERTEX_LAYOUT_CACHE) && !defined(STRICT_DRAW_COMPLIANCE) && !defined(DRAW_SPEEDHACK)
+ 	sceClibMemset(&vertex_layout_cache, 0, sizeof(vertex_layout_cache));
+-	vertex_layout_cache_id = 0;
++	sceClibMemset(vertex_layout_next_way, 0, sizeof(vertex_layout_next_way));
+ #endif
+ 
+ 	// Init custom shaders
+diff --git a/source/draw.c b/source/draw.c
+index e9e6c8c..f560bc2 100644
+--- a/source/draw.c
++++ b/source/draw.c
+@@ -23,6 +23,11 @@
+ #include "shared.h"
+ #include "vitaGL.h"
+ 
++/* dah2 (build 106): draw packets (vitaGL.h, custom_shaders.c) */
++extern void vgl_pk_emit(uint32_t prim, uint32_t ifmt, const void *idx, uint32_t count);
++#define sceGxmDraw(c, pr, f, ix, n) ((vglDrawPacketHook && cur_program) ? vgl_pk_emit((uint32_t)(pr), (uint32_t)(f), (ix), (uint32_t)(n)) : (void)0, \
++	sceGxmDraw((c), (pr), (f), (ix), (n)))
++
+ GLboolean prim_is_non_native = GL_FALSE; // Flag for when a primitive not supported natively by sceGxm is used
+ 
+ #ifndef INDICES_DRAW_SPEEDHACK
+diff --git a/source/gxm.c b/source/gxm.c
+index 3894e19..42ad0fa 100644
+--- a/source/gxm.c
++++ b/source/gxm.c
+@@ -579,6 +579,56 @@ static inline __attribute__((always_inline)) void scene_end(void) {
+ 		sceDisplayWaitVblankStartMulti(vsync_interval);
+ }
+ 
++/* dah2 (build 117): depth/stencil load and store per scene. vitaGL (STORE_DEPTH_STENCIL) loads and stores
++ * every depth/stencil surface at every scene: at 960x544 that is ~2.6 MB each way per scene (DF32M + S8).
++ * With the policy on (vglDah2DepthPolicy): a scene that starts with a full depth + stencil clear does not
++ * load; a surface whose next scene has started with such a clear for 300 frames running is not stored
++ * (the first scene that continues one -- no clear -- turns storing back on); the display's own surface
++ * (only the port's present and blits draw there, none depth-tested) is neither loaded nor stored. */
++int vgl_dah2_ds_policy;
++int vgl_dah2_fresh_clear;
++uint32_t vgl_dah2_ds_stats[3];        /* scenes without a load, without a store, scenes */
++/* build 118: learned per scene position on the surface (0 = the scene that cleared it, 1 = the one after,
++ * ...): what a position stores is needed only if a scene continues the surface at the next position */
++static struct { const void *ds; int pos; uint32_t needed_after[8]; } dah2_dst[16];
++void vglDah2DepthPolicy(int on) { vgl_dah2_ds_policy = on; }
++static void dah2_ds_modes(SceGxmDepthStencilSurface *ds, int display)
++{
++	int i, slot = -1, freei = -1, load, store, p;
++	if (!vgl_dah2_ds_policy || !ds) { vgl_dah2_fresh_clear = 0; return; }
++	if (display) {
++		load = store = 0;
++	} else {
++		for (i = 0; i < 16; i++) {
++			if (dah2_dst[i].ds == ds) { slot = i; break; }
++			if (!dah2_dst[i].ds && freei < 0) freei = i;
++		}
++		if (slot < 0) {
++			slot = freei >= 0 ? freei : (int)(vgl_framecount % 16);
++			dah2_dst[slot].ds = ds;
++			dah2_dst[slot].pos = 0;
++			for (i = 0; i < 8; i++) dah2_dst[slot].needed_after[i] = vgl_framecount;
++		}
++		if (vgl_dah2_fresh_clear)
++			p = 0;
++		else {
++			p = dah2_dst[slot].pos + 1;
++			if (p > 7) p = 7;
++			dah2_dst[slot].needed_after[p - 1] = vgl_framecount;   /* the scene before at p-1 had to store */
++		}
++		dah2_dst[slot].pos = p;
++		load = !vgl_dah2_fresh_clear;
++		store = vgl_framecount - dah2_dst[slot].needed_after[p] < 300;
++	}
++	sceGxmDepthStencilSurfaceSetForceLoadMode(ds, load ? SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED : SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED);
++	sceGxmDepthStencilSurfaceSetForceStoreMode(ds, store ? SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED : SCE_GXM_DEPTH_STENCIL_FORCE_STORE_DISABLED);
++	vgl_dah2_ds_stats[0] += !load; vgl_dah2_ds_stats[1] += !store; vgl_dah2_ds_stats[2]++;
++	vgl_dah2_fresh_clear = 0;
++}
++
++/* dah2 (build 115): whether scene_reset would start a scene now (the packet replay forgets its state then) */
++GLboolean vgl_dah2_scene_pending(void) { return in_use_framebuffer != active_write_fb || needs_scene_reset || dirty_framebuffer || dirty_query; }
++
+ void scene_reset(void) {
+ 	if (in_use_framebuffer != active_write_fb || needs_scene_reset || dirty_framebuffer || dirty_query) {
+ 		scene_not_flushed = GL_TRUE;
+@@ -622,6 +672,7 @@ void scene_reset(void) {
+ 				shared_fb_info.vsync = vsync_interval;
+ 				gxm_back_buffer_index = (shared_fb_info.index + 1) % 2;
+ 			}
++			dah2_ds_modes(&gxm_depth_stencil_surface, 1);
+ 			int r = sceGxmBeginScene(gxm_context, 0, gxm_render_target,
+ 				NULL, NULL,
+ 				gxm_sync_objects[gxm_back_buffer_index],
+@@ -672,8 +723,10 @@ void scene_reset(void) {
+ #ifdef RECYCLE_RENDERTARGETS
+ 			fbo_rt->last_frame = vgl_framecount;
+ #endif
++			dah2_ds_modes(active_write_fb->depthbuffer_ptr, 0);
+ 			int r = sceGxmBeginScene(gxm_context, 0, fbo_rt->rt,
+ #else
++			dah2_ds_modes(active_write_fb->depthbuffer_ptr, 0);
+ 			int r = sceGxmBeginScene(gxm_context, 0, active_write_fb->target,
+ #endif
+ 					NULL, NULL, NULL,
+@@ -761,6 +814,9 @@ void vglSetDisplayBufferCount(int count) {
+ 	gxm_display_buffer_count = count;
+ }
+ 
++/* dah2: where vglSwapBuffers' time goes (us, summed; the port reads and clears them): 0 scene end,
++ * 1 display queue entry (waits while the queue is full), 2 garbage collector hand-off, 3 swaps */
++uint32_t vgl_dah2_swap_us[4];
+ void vglSwapBuffers(GLboolean has_commondialog) {
+ 	THREAD_SAFE()
+ 
+@@ -817,6 +873,10 @@ void vglSwapBuffers(GLboolean has_commondialog) {
+ 	vgl_circular_idx = vgl_framecount % gxm_display_buffer_count;
+ 	circular_data_pool_ptr[vgl_circular_idx] = circular_data_pool[vgl_circular_idx];
+ #endif
++	{
++		extern void vglUniformPoolNextFrame(uint32_t seg);
++		vglUniformPoolNextFrame(vgl_framecount % gxm_display_buffer_count);
++	}
+ 
+ 	// Marking uniform values as dirty at each frame end just to be safe
+ 	dirty_frag_unifs = 0xFFFFFFFF;
+@@ -825,8 +885,11 @@ void vglSwapBuffers(GLboolean has_commondialog) {
+ 	dirty_shader_vert_unifs = GL_TRUE;
+ 	needs_end_scene = GL_FALSE;
+ 
++	uint32_t dah2_t0 = sceKernelGetProcessTimeLow();
+ 	if (!needs_scene_reset)
+ 		scene_end();
++	vgl_dah2_swap_us[0] += sceKernelGetProcessTimeLow() - dah2_t0;
++	vgl_dah2_swap_us[3]++;
+ 
+ 	if (vgl_has_cdlg_support && has_commondialog) {
+ 		// Performing commondialog update
+@@ -944,7 +1007,9 @@ void vglSwapBuffers(GLboolean has_commondialog) {
+ #ifdef HAVE_PROFILING
+ 		tick = sceKernelGetProcessTimeLow();
+ #endif
++		dah2_t0 = sceKernelGetProcessTimeLow();
+ 		sceGxmDisplayQueueAddEntry(gxm_sync_objects[gxm_front_buffer_index], gxm_sync_objects[gxm_back_buffer_index], &queue_cb_data);
++		vgl_dah2_swap_us[1] += sceKernelGetProcessTimeLow() - dah2_t0;
+ #ifdef HAVE_PROFILING
+ 		gpu_stall_cnt += sceKernelGetProcessTimeLow() - tick;
+ #endif
+@@ -981,8 +1046,10 @@ void vglSwapBuffers(GLboolean has_commondialog) {
+ #ifdef HAVE_SINGLE_THREADED_GC
+ 	garbage_collector(0, NULL);
+ #else
++	dah2_t0 = sceKernelGetProcessTimeLow();
+ 	sceKernelWaitSema(gc_mutex[1], 1, NULL);
+ 	sceKernelSignalSema(gc_mutex[0], 1);
++	vgl_dah2_swap_us[2] += sceKernelGetProcessTimeLow() - dah2_t0;
+ #endif
+ }
+ 
+diff --git a/source/misc.c b/source/misc.c
+index 1cad6a5..4b2f1ad 100644
+--- a/source/misc.c
++++ b/source/misc.c
+@@ -648,6 +648,13 @@ void glClear(GLbitfield mask) {
+ 		SET_GL_ERROR(GL_INVALID_VALUE);
+ 	}
+ #endif
++	{	/* dah2 (build 117): a scene that starts with a full depth + stencil clear need not load them */
++		extern int vgl_dah2_ds_policy, vgl_dah2_fresh_clear;
++		extern GLboolean vgl_dah2_scene_pending(void);
++		if (vgl_dah2_ds_policy && (mask & GL_DEPTH_BUFFER_BIT) && (mask & GL_STENCIL_BUFFER_BIT) && depth_mask_state
++			&& stencil_mask_front_write == 0xFF && !scissor_test_state && vgl_dah2_scene_pending())
++			vgl_dah2_fresh_clear = 1;
++	}
+ 	scene_reset();
+ 
+ 	// Invalidating viewport and culling
+diff --git a/source/utils/debug_utils.h b/source/utils/debug_utils.h
+index d289d2c..326deae 100644
+--- a/source/utils/debug_utils.h
++++ b/source/utils/debug_utils.h
+@@ -31,7 +31,9 @@ extern "C" {
+ // Debugging tool
+ char *get_gxm_error_literal(uint32_t code);
+ #ifdef LOG_ERRORS
+-#define vgl_log sceClibPrintf
++/* dah2: route vitaGL's diagnostics into the app's own log */
++void dah2_vgl_log(const char *fmt, ...);
++#define vgl_log dah2_vgl_log
+ #else
+ #define vgl_log(...)
+ #endif
+diff --git a/source/utils/gpu_utils.c b/source/utils/gpu_utils.c
+index 6ae72c0..0b8da45 100644
+--- a/source/utils/gpu_utils.c
++++ b/source/utils/gpu_utils.c
+@@ -581,6 +581,11 @@ static inline __attribute__((always_inline)) int gpu_get_compressed_mip_offset(i
+ 	return gpu_get_compressed_mipchain_size(level - 1, width, height, format);
+ }
+ 
++/* dah2: compressed textures are swizzled on the CPU. Uploaded through
++ * sceGxmTransferCopy in the middle of a frame (the title streams textures
++ * while it draws), they came out as zeros on the device -- every DXT texture
++ * black or invisible -- while the CPU path is synchronous and always right. */
++#define VGL_TRANSFER_SWIZZLE 0
+ void gpu_alloc_compressed_cube_texture(uint32_t w, uint32_t h, SceGxmTextureFormat format, uint32_t image_size, const void *data, texture *tex, uint8_t src_bpp, GLboolean uncompressed, int index) {
+ 	// If there's already a texture in passed texture object we first dealloc it
+ 	if (tex->status == TEX_VALID && tex->faces_counter >= 6) {
+@@ -628,7 +633,7 @@ void gpu_alloc_compressed_cube_texture(uint32_t w, uint32_t h, SceGxmTextureForm
+ 				case SCE_GXM_TEXTURE_FORMAT_UBC2_ABGR:
+ 				case SCE_GXM_TEXTURE_FORMAT_UBC3_ABGR:
+ 				case SCE_GXM_TEXTURE_FORMAT_UBC5_GR:
+-					if (aligned_width == w && aligned_height == h && h <= 2048 && w <= 2048) {
++					if (VGL_TRANSFER_SWIZZLE && aligned_width == w && aligned_height == h && h <= 2048 && w <= 2048) {
+ #ifdef TEXTURE_UPLOADS_SPEEDHACK
+ 						void *mapped_src = data;
+ #else
+@@ -646,7 +651,7 @@ void gpu_alloc_compressed_cube_texture(uint32_t w, uint32_t h, SceGxmTextureForm
+ 					SwizzleTexDataETC1((uint8_t *)mip_data, (uint8_t *)data, 0, 0, ALIGNBLOCK(w, 4), ALIGNBLOCK(h, 4), ALIGNBLOCK(w, 4), ALIGNBLOCK(MIN(aligned_width, aligned_height), 4));
+ 					break;
+ 				case SCE_GXM_TEXTURE_FORMAT_PVRTII2BPP_ABGR:
+-					if (aligned_width == w && aligned_height == h && h <= 2048) {
++					if (VGL_TRANSFER_SWIZZLE && aligned_width == w && aligned_height == h && h <= 2048) {
+ #ifdef TEXTURE_UPLOADS_SPEEDHACK
+ 						void *mapped_src = data;
+ #else
+@@ -661,7 +666,7 @@ void gpu_alloc_compressed_cube_texture(uint32_t w, uint32_t h, SceGxmTextureForm
+ 					}
+ 					break;
+ 				default:
+-					if (aligned_width == w && aligned_height == h && h <= 2048) {
++					if (VGL_TRANSFER_SWIZZLE && aligned_width == w && aligned_height == h && h <= 2048) {
+ #ifdef TEXTURE_UPLOADS_SPEEDHACK
+ 						void *mapped_src = data;
+ #else
+@@ -772,7 +777,7 @@ void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, Sce
+ 				case SCE_GXM_TEXTURE_FORMAT_UBC2_ABGR:
+ 				case SCE_GXM_TEXTURE_FORMAT_UBC3_ABGR:
+ 				case SCE_GXM_TEXTURE_FORMAT_UBC5_GR:
+-					if (aligned_width == w && aligned_height == h && h <= 2048 && w <= 2048) {
++					if (VGL_TRANSFER_SWIZZLE && aligned_width == w && aligned_height == h && h <= 2048 && w <= 2048) {
+ #ifdef TEXTURE_UPLOADS_SPEEDHACK
+ 						void *mapped_src = data;
+ #else
+@@ -790,7 +795,7 @@ void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, Sce
+ 					SwizzleTexDataETC1((uint8_t *)mip_data, (uint8_t *)data, 0, 0, ALIGNBLOCK(w, 4), ALIGNBLOCK(h, 4), ALIGNBLOCK(w, 4), ALIGNBLOCK(MIN(aligned_width, aligned_height), 4));
+ 					break;
+ 				case SCE_GXM_TEXTURE_FORMAT_PVRTII2BPP_ABGR:
+-					if (aligned_width == w && aligned_height == h && h <= 2048) {
++					if (VGL_TRANSFER_SWIZZLE && aligned_width == w && aligned_height == h && h <= 2048) {
+ #ifdef TEXTURE_UPLOADS_SPEEDHACK
+ 						void *mapped_src = data;
+ #else
+@@ -805,7 +810,7 @@ void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, Sce
+ 					}
+ 					break;
+ 				default:
+-					if (aligned_width == w && aligned_height == h && h <= 2048) {
++					if (VGL_TRANSFER_SWIZZLE && aligned_width == w && aligned_height == h && h <= 2048) {
+ #ifdef TEXTURE_UPLOADS_SPEEDHACK
+ 						void *mapped_src = data;
+ #else
+diff --git a/source/utils/gxm_utils.c b/source/utils/gxm_utils.c
+index 61803f3..4e0f47b 100644
+--- a/source/utils/gxm_utils.c
++++ b/source/utils/gxm_utils.c
+@@ -28,12 +28,20 @@
+ #define XXH_memset sceClibMemset
+ #include "xxhash_utils.h"
+ 
+-#define UNIFORM_CIRCULAR_POOL_SIZE (2 * 1024 * 1024)
++/* dah2: the uniform pool is split into one segment per display buffer and
++ * moves to the next segment at every swap, the way the circular data pool
++ * does. As one ring it was reused as soon as it wrapped, while the GPU --
++ * running frames behind -- had not yet read the uniforms of earlier draws:
++ * their transforms, colours and fog were overwritten under them. */
++#define UNIFORM_POOL_SEGMENT (4 * 1024 * 1024)
++#define UNIFORM_CIRCULAR_POOL_SIZE UNIFORM_POOL_SEGMENT
+ 
+ void *vgl_def_frag_buf = NULL;
+ void *vgl_def_vert_buf = NULL;
++static uint8_t *unif_pool_base = NULL;
+ static uint8_t *unif_pool = NULL;
+ static uint32_t unif_idx = 0;
++uint32_t vgl_unif_frame_bytes = 0, vgl_unif_frame_peak = 0, vgl_unif_overflows = 0;
+ 
+ #define VERTEX_PROGRAM_CACHE_WAYS 4
+ #define VERTEX_PROGRAM_CACHE_SETS 64
+@@ -219,21 +227,34 @@ void vglVertexProgramCacheInvalidate(SceGxmShaderPatcherId id) {
+ }
+ 
+ void vglSetupUniformCircularPool() {
+-	if (!unif_pool) {
+-		unif_pool = gpu_alloc_mapped_for_cpu(UNIFORM_CIRCULAR_POOL_SIZE);
++	if (!unif_pool_base) {
++		uint32_t total = UNIFORM_POOL_SEGMENT * DISPLAY_MAX_BUFFER_COUNT;
++		if (gxm_display_buffer_count && gxm_display_buffer_count < DISPLAY_MAX_BUFFER_COUNT)
++			total = UNIFORM_POOL_SEGMENT * gxm_display_buffer_count;
++		unif_pool_base = vgl_malloc(total, VGL_MEM_VRAM);
++		if (!unif_pool_base)
++			unif_pool_base = gpu_alloc_mapped_for_cpu(total);
++		unif_pool = unif_pool_base;
+ 	}
+ }
+ 
++/* Called at every swap, with the index of the display buffer the next frame
++ * belongs to: that segment's last use is a frame the GPU has finished. */
++void vglUniformPoolNextFrame(uint32_t seg) {
++	if (vgl_unif_frame_bytes > vgl_unif_frame_peak)
++		vgl_unif_frame_peak = vgl_unif_frame_bytes;
++	vgl_unif_frame_bytes = 0;
++	if (unif_pool_base)
++		unif_pool = unif_pool_base + (size_t)seg * UNIFORM_POOL_SEGMENT;
++	unif_idx = 0;
++}
++
+ void *vglReserveUniformCircularPoolBuffer(uint32_t size) {
+ 	void *r;
++	size = (size + 15) & ~15u;
++	vgl_unif_frame_bytes += size;
+ 	if (unif_idx + size >= UNIFORM_CIRCULAR_POOL_SIZE) {
+-#ifndef SKIP_ERROR_HANDLING
+-		static uint32_t last_frame_swap = 0;
+-		if (last_frame_swap == vgl_framecount) {
+-			vgl_log("%s:%d Circular Uniform Pool outage detected! Consider increasing UNIFORM_CIRCULAR_POOL_SIZE...\n", __FILE__, __LINE__);
+-		}
+-		last_frame_swap = vgl_framecount;
+-#endif
++		vgl_unif_overflows++;
+ 		r = unif_pool;
+ 		unif_idx = size;
+ 	} else {
+diff --git a/source/vgl.c b/source/vgl.c
+index 78b6135..26d0a87 100644
+--- a/source/vgl.c
++++ b/source/vgl.c
+@@ -223,22 +223,11 @@ GLboolean vglInitWithCustomSizes(int pool_size, int width, int height, int ram_p
+ 	sceIoMkdir(vgl_shader_cache_path, 0777);
+ 	sprintf(fname, "%s/v", vgl_shader_cache_path);
+ 	sceIoMkdir(fname, 0777);
+-	char dirname[256];
+-	int dirlen = sprintf(dirname, "%s/00", fname);
+-	GLboolean skip_creation = sceIoMkdir(dirname, 0777) != 0;
+-	if (!skip_creation) {
+-		for (int i = 1; i <= 0xFF; i++) {
+-			sprintf(&dirname[dirlen - 2], "%02X", i);
+-			sceIoMkdir(dirname, 0777);
+-		}
+-		sprintf(fname, "%s/f", vgl_shader_cache_path);
+-		sceIoMkdir(fname, 0777);
+-		dirname[dirlen - 4] = 'f';
+-		for (int i = 0; i <= 0xFF; i++) {
+-			sprintf(&dirname[dirlen - 2], "%02X", i);
+-			sceIoMkdir(dirname, 0777);
+-		}
+-	}
++	/* dah2 build 134: the 512 hash folders (v/00..FF, f/00..FF) are made when a shader is first saved
++	 * into one (vgl_compile_shader), not here: making them all took ~55 s of a first boot on the
++	 * user's card (an exFAT folder is a zeroed cluster each). */
++	sprintf(fname, "%s/f", vgl_shader_cache_path);
++	sceIoMkdir(fname, 0777);
+ #endif
+ 	// Check if framebuffer size is valid
+ 	GLboolean res_fallback = GL_FALSE;
+@@ -622,6 +611,8 @@ void *vglMalloc(uint32_t size) {
+ 
+ 	// If it fails, as last resort, we try VRAM
+ 	res = vgl_malloc(size, VGL_MEM_VRAM);
++	if (!res)
++		vgl_log("%s:%d vglMalloc: %u bytes could not be allocated from any pool\n", __FILE__, __LINE__, size);
+ 
+ 	if (!res) {
+ 		vgl_log("%s:%d: vglMalloc failed allocating %u bytes (Call generated from 0x%08X). Attempting to recover enough memory to go past it.\n", __FILE__, __LINE__, size, __builtin_return_address(0));
+diff --git a/source/vitaGL.h b/source/vitaGL.h
+index 336bc14..db0a5ea 100644
+--- a/source/vitaGL.h
++++ b/source/vitaGL.h
+@@ -1322,6 +1322,37 @@ void vglUseExtraMem(GLboolean usage);
+ // Simplified function to enable or disable V-Sync. For more fine granularity on the swap interval use eglSwapInterval.
+ void vglWaitVblankStart(GLboolean enable);
+ 
++/* dah2 (build 106): draw packets. With vglDrawPacketHook set, every draw made with a custom program
++ * hands the hook what it gave the GPU -- programs, the vertex streams and fragment textures it set,
++ * the default uniform buffers in effect (and the program's CPU copy of its vertex uniforms), the
++ * index buffer and primitive -- right before its sceGxmDraw. vglDrawPacketReplay issues such a draw
++ * again in the current scene (scene_reset first), with other vertex uniforms if given (NULL: the
++ * packet's own buffer). Everything a packet points at must still be live: same frame. */
++typedef struct {
++	const void *vprog, *fprog;            /* SceGxmVertexProgram *, SceGxmFragmentProgram * */
++	const void *vunif, *funif;            /* default uniform buffers in effect (GPU memory) */
++	const void *vunif_cpu;                /* the program's own copy of its vertex uniforms */
++	uint32_t vunif_size, funif_size;      /* bytes */
++	uint32_t smask, tmask;                /* vertex streams / fragment textures this draw set */
++	const void *stream[16];
++	uint32_t tex[8][4];                   /* SceGxmTexture words */
++	uint32_t prim, ifmt, count;
++	const void *idx;
++	uint32_t flags;                       /* VGL_PK_* */
++	GLuint program;                       /* the GL program */
++} vglDrawPacket;
++#define VGL_PK_UNSUPPORTED 1                  /* vertex textures, texture units past 8, not triangles */
++extern void (*vglDrawPacketHook)(const vglDrawPacket *pk);
++void vglDrawPacketReplay(const vglDrawPacket *pk, const void *vunif_data);
++/* dah2 (build 115): the same in two steps -- Prep sets the state (skipping what the replayed draw before
++ * set already) and, unless own_unif, returns a new vertex uniform buffer to fill; Draw makes the draw.
++ * Reset: the GXM state may have changed since the last replayed draw (a clear, a framebuffer, a live draw). */
++void *vglDrawPacketReplayPrep(const vglDrawPacket *pk, int own_unif);
++void vglDrawPacketReplayDraw(const vglDrawPacket *pk);
++void vglDrawPacketReplayReset(void);
++/* dah2 (build 117): depth/stencil load/store per scene (gxm.c dah2_ds_modes); on = 1 */
++void vglDah2DepthPolicy(int on);
++
+ #ifdef __cplusplus
+ }
+ #endif

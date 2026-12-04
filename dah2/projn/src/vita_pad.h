@@ -1,0 +1,1 @@
+#define DAH2_PAD_BYTES 160

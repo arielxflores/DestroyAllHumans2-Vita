@@ -1,0 +1,11 @@
+# generated from the game's own executable (see README: Building from source)
+dah2/projn/src/recomp/gen/recomp_0*.c
+dah2/projn/src/recomp/gen/recomp_dispatch.c
+dah2/projn/src/recomp/gen/recomp_funcs.h
+dah2/projn/src/recomp/gen/recomp_stubs_unresolved.c
+# build output and game files
+build*/
+*.vpk
+*.elf
+*.xbe
+*.iso
