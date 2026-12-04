@@ -48,7 +48,7 @@ Requirements:
 - Recommended: the [CapUnlocker](https://github.com/GrapheneCt/CapUnlocker) kernel plugin, which lets the game use
   the Vita's fourth CPU core. Without it the game runs, but slower: 22-26 fps measured in the town, against 27-30
   with it.
-- Free space on `ux0:` for the game files: about 150 MB, plus up to about 1.5 GB for the movies
+- Free space on `ux0:` for the game files: about 2 GB
 
 Steps:
 
