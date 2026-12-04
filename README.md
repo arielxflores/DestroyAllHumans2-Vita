@@ -26,7 +26,7 @@ problems with the Vita version here.
 - Music, voices and sound effects; the game's movies, played with the Vita's hardware video decoder.
 - The prompts show PlayStation buttons: the PS2 version's own pictures if you also own that disc (see
   [PlayStation button pictures](#playstation-button-pictures-optional)), otherwise pictures drawn by the port.
-- The HUD is moved near the screen's edges, as in the PS2 version (the Xbox version keeps it inside a TV's safe
+- The HUD is moved near the screen's edges(the Xbox version keeps it inside a TV's safe
   frame); a setting puts it back.
 - The rear touch pad and the front screen's corners give the Xbox buttons the Vita lacks (White, Black and the
   stick clicks); on a PS TV the DualShock's own L2, R2, L3 and R3 do.
